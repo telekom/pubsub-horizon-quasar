@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -226,6 +227,135 @@ func TestService_Integration(t *testing.T) {
 		assert.Error(t, NewService(nil, zooClient, time.Second, 0, time.Second).Start())
 	})
 
+	t.Run("Cleanup", func(t *testing.T) {
+		const active = "000000000000000000000002"
+		const stale = "000000000000000000000001"
+
+		setup := func(t *testing.T, staleCount int) *Service {
+			t.Helper()
+			resetZNodes(t)
+			require.NoError(t, sourceCol.Drop(t.Context()))
+			require.NoError(t, targetCol.Drop(t.Context()))
+			client := newMongoClient(t)
+			_, err := sourceCol.InsertOne(t.Context(), bson.M{"_id": "sub-1"})
+			require.NoError(t, err)
+			docs := []any{bson.M{"snapshotId": active, "subscriptionId": "active"}}
+			for i := range staleCount {
+				docs = append(docs, bson.M{"snapshotId": stale, "subscriptionId": i})
+			}
+			_, err = targetCol.InsertMany(t.Context(), docs)
+			require.NoError(t, err)
+
+			svc := NewService(client, zooClient, time.Hour, 0, time.Hour)
+			t.Cleanup(svc.Stop)
+			svc.head = &state.Head{HistoryEntry: state.HistoryEntry{ID: active, DocumentCount: 1}}
+			svc.lastResumeToken = &state.ResumeToken{Value: "next"}
+			head, err := json.Marshal(svc.head)
+			require.NoError(t, err)
+			require.NoError(t, zooClient.Write(zoo.ZNodePrepared, head))
+			require.NoError(t, zooClient.Write(zoo.ZNodeActivated, head))
+			return svc
+		}
+
+		t.Run("CommitBeforePrepared", func(t *testing.T) {
+			svc := setup(t, 1)
+			waitForCommit, releaseCommit := pauseMongo(t, rawMongo, "waitAfterCommandFinishesExecution",
+				bson.M{"commands": bson.A{"commitTransaction"}})
+			rebuilt := make(chan bool, 1)
+			svc.svcWg.Go(func() { rebuilt <- svc.rebuildSnapshot() })
+			waitForCommit()
+
+			unpublished, err := svc.mongo.FindStaleSnapshotIds(t.Context(), []string{active, stale})
+			require.NoError(t, err)
+			require.Len(t, unpublished, 1, "the fresh commit must be visible to cleanup")
+			require.Equal(t, active, readHead(t, zoo.ZNodePrepared).ID)
+			if svc.headMu.TryLock() {
+				svc.headMu.Unlock()
+				t.Error("cleanup selection must be locked out until PREPARED is published")
+			}
+
+			cleaned := make(chan struct{})
+			svc.svcWg.Go(func() {
+				defer close(cleaned)
+				svc.cleanupSnapshots()
+			})
+			releaseCommit()
+			require.True(t, <-rebuilt)
+			<-cleaned
+			prepared := readHead(t, zoo.ZNodePrepared)
+			require.Equal(t, unpublished[0], prepared.ID)
+			assert.Equal(t, prepared.DocumentCount, countSnapshot(t, prepared.ID))
+			assert.EqualValues(t, 0, countSnapshot(t, stale))
+		})
+
+		t.Run("CommitDuringDelete", func(t *testing.T) {
+			svc := setup(t, 2048)
+			staleIds := svc.collectStaleSnapshotIds()
+			require.Equal(t, []string{stale}, staleIds)
+			waitForDelete, releaseDelete := pauseMongo(t, rawMongo, "setYieldAllLocksHang",
+				bson.M{"namespace": testDatabase + "." + testTargetCol})
+			deleted := make(chan error, 1)
+			svc.svcWg.Go(func() {
+				_, err := svc.mongo.DeleteSnapshots(t.Context(), staleIds)
+				deleted <- err
+			})
+			waitForDelete()
+
+			id, inserted, err := svc.mongo.CreateSnapshot()
+			require.NoError(t, err)
+			require.Positive(t, inserted)
+			releaseDelete()
+			require.NoError(t, <-deleted)
+			assert.Equal(t, inserted, countSnapshot(t, id))
+			assert.EqualValues(t, 0, countSnapshot(t, stale))
+			assert.EqualValues(t, 1, countSnapshot(t, active))
+		})
+
+		t.Run("ProtectsPreparedAndActivatedHistory", func(t *testing.T) {
+			svc := setup(t, 1)
+			require.NoError(t, zooClient.Write(zoo.ZNodePrepared,
+				[]byte(`{"snapshotId":"prepared","history":[{"snapshotId":"prepared-history"}]}`)))
+			require.NoError(t, zooClient.Write(zoo.ZNodeActivated,
+				[]byte(`{"snapshotId":"activated","history":[{"snapshotId":"activated-history"}]}`)))
+			protected := []string{"prepared", "prepared-history", "activated", "activated-history"}
+			for _, id := range protected {
+				_, err := targetCol.InsertOne(t.Context(), bson.M{"snapshotId": id})
+				require.NoError(t, err)
+			}
+			svc.cleanupSnapshots()
+			for _, id := range append(protected, active) {
+				assert.EqualValues(t, 1, countSnapshot(t, id), "retained snapshot %s", id)
+			}
+			assert.EqualValues(t, 0, countSnapshot(t, stale))
+		})
+
+		t.Run("SkipsCleanupWithoutValidPreparedHead", func(t *testing.T) {
+			svc := setup(t, 1)
+			require.NoError(t, zooClient.Write(zoo.ZNodePrepared, []byte(`{}`)))
+			svc.cleanupSnapshots()
+			assert.EqualValues(t, 1, countSnapshot(t, stale))
+		})
+
+		t.Run("SkipsCleanupUntilPreparedWriteSucceeds", func(t *testing.T) {
+			svc := setup(t, 1)
+			_, err := zkConn.SetACL(t.Context(), zoo.ZNodePrepared, zk.WorldACL(zk.PermRead|zk.PermAdmin), -1)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := zkConn.SetACL(context.Background(), zoo.ZNodePrepared, zk.WorldACL(zk.PermAll), -1)
+				require.NoError(t, err)
+			})
+			require.False(t, svc.rebuildSnapshot())
+			svc.cleanupSnapshots()
+			assert.EqualValues(t, 1, countSnapshot(t, stale))
+
+			_, err = zkConn.SetACL(t.Context(), zoo.ZNodePrepared, zk.WorldACL(zk.PermAll), -1)
+			require.NoError(t, err)
+			require.True(t, svc.rebuildSnapshot())
+			svc.cleanupSnapshots()
+			assert.EqualValues(t, 0, countSnapshot(t, stale))
+		})
+	})
+
 	t.Run("Lifecycle", func(t *testing.T) {
 		resetZNodes(t)
 		require.NoError(t, sourceCol.Drop(t.Context()))
@@ -295,4 +425,28 @@ func TestService_Integration(t *testing.T) {
 			assert.Equal(t, prepared.ID, readHead(t, zoo.ZNodePrepared).ID, "no snapshot without changes")
 		})
 	})
+}
+
+func pauseMongo(t *testing.T, client *mongodriver.Client, name string, data bson.M) (func(), func()) {
+	t.Helper()
+	admin := client.Database("admin")
+	var baseline struct{ Count int64 }
+	require.NoError(t, admin.RunCommand(t.Context(), bson.D{
+		{Key: "configureFailPoint", Value: name}, {Key: "mode", Value: "alwaysOn"}, {Key: "data", Value: data},
+	}).Decode(&baseline))
+	release := sync.OnceFunc(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, admin.RunCommand(ctx, bson.D{
+			{Key: "configureFailPoint", Value: name}, {Key: "mode", Value: "off"},
+		}).Err())
+	})
+	t.Cleanup(release)
+	return func() {
+		require.NoError(t, admin.RunCommand(t.Context(), bson.D{
+			{Key: "waitForFailPoint", Value: name},
+			{Key: "timesEntered", Value: baseline.Count + 1},
+			{Key: "maxTimeMS", Value: 10000},
+		}).Err())
+	}, release
 }
