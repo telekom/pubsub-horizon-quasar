@@ -263,11 +263,26 @@ func (c *Client) writeBulk(ctx context.Context, bulk []mongo.WriteModel) (*mongo
 	return result.(*mongo.BulkWriteResult), nil
 }
 
-func (c *Client) DeleteStaleSnapshots(retainedSnapshotIds []string) (*mongo.DeleteResult, error) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+func (c *Client) FindStaleSnapshotIds(ctx context.Context, retainedSnapshotIds []string) ([]string, error) {
+	target := c.targetCollection.Database().Collection(
+		c.targetCollection.Name(), options.Collection().SetReadPreference(readpref.Primary()))
+	query := bson.M{"snapshotId": bson.M{"$nin": retainedSnapshotIds}}
+	values, err := target.Distinct(ctx, "snapshotId", query)
+	if err != nil {
+		return nil, err
+	}
 
-	query := bson.D{{"snapshotId", bson.D{{"$nin", retainedSnapshotIds}}}}
+	snapshotIds := make([]string, 0, len(values))
+	for _, value := range values {
+		if id, ok := value.(string); ok && id != "" {
+			snapshotIds = append(snapshotIds, id)
+		}
+	}
+	return snapshotIds, nil
+}
+
+func (c *Client) DeleteSnapshots(ctx context.Context, snapshotIds []string) (*mongo.DeleteResult, error) {
+	query := bson.M{"snapshotId": bson.M{"$in": snapshotIds}}
 	return c.targetCollection.DeleteMany(ctx, query)
 }
 

@@ -55,7 +55,7 @@ The Quasar Snapshot Service provides point-in-time subscription snapshots stored
 3. **Prepared Head Publication:** The snapshot metadata (`Head`) containing `snapshotId`, `documentCount`, `created`, `resumeToken`, and retained `history` is written to ZooKeeper at `/horizon/subscriptions/prepared`.
 4. **Preloading & Activation Delay:** Consumers watching the `prepared` znode detect the new snapshot and preload the dataset into local staging caches. Quasar waits for a configurable `activationDelay`.
 5. **Activated Head Publication:** After `activationDelay` elapses, the metadata is written to `/horizon/subscriptions/activated`. Consumers watching `activated` switch their active cache to the preloaded snapshot.
-6. **Periodic Retention Cleanup:** A background job periodically collects active and historical snapshot IDs from both the in-memory head and the activated ZooKeeper node, deleting older, unreferenced snapshot documents from MongoDB.
+6. **Periodic Retention Cleanup:** A background job protects active and historical IDs from the in-memory head and both ZooKeeper heads, then deletes only the unreferenced snapshot IDs it found in MongoDB.
 
 ## File and package overview
 
@@ -175,8 +175,9 @@ sequenceDiagram
 
     Note over S,M: Background Retention (runCleanupJob)
     loop Every cleanupInterval
-        S->>Z: Read activated head
-        S->>M: DeleteStaleSnapshots(retained IDs from Head + Activated)
+        S->>Z: Read prepared and activated heads
+        S->>M: Find unreferenced snapshot IDs
+        S->>M: Delete only those snapshot IDs
     end
 ```
 
@@ -291,19 +292,22 @@ Watch /horizon/subscriptions/activated
 The background cleanup routine runs every `snapshot.cleanupInterval` via `Service.runCleanupJob()`:
 
 ```text
-Cleanup Tick -> Gather Retained Snapshot IDs (Head + Activated)
-             -> Execute MongoDB DeleteMany where snapshotId not in retained IDs
+Cleanup Tick -> Gather Retained Snapshot IDs (Head + Prepared + Activated)
+             -> Find Existing Unreferenced Snapshot IDs
+             -> Execute MongoDB DeleteMany for only those IDs
 ```
 
 1. **Retained ID Collection:**
    - Active and historical IDs from in-memory `s.head` (`head.GetSnapshotIds()`, including current `snapshotId` plus up to 3 `history` entries).
-   - Active and historical IDs from the ZooKeeper `/horizon/subscriptions/activated` znode.
-   - Retained IDs are merged to guarantee that neither actively queried nor recently activated versions are purged prematurely.
+   - Current and historical IDs from the ZooKeeper `prepared` and `activated` znodes.
+   - The job skips cleanup if the heads cannot be read reliably or a `prepared` write is still uncertain. A missing `activated` head is allowed during initial publication.
+   - Snapshot creation through `prepared` publication and the selection of unreferenced IDs cannot overlap in the same Quasar process. This requires a single active Quasar writer per snapshot collection.
 2. **Purge Execution:**
-   - Executes MongoDB `DeleteMany` on the target collection with the filter:
+   - Executes MongoDB `DeleteMany` on the target collection using the fixed list of unreferenced snapshot IDs:
      ```json
-     { "snapshotId": { "$nin": [ "<retainedId1>", "<retainedId2>", ... ] } }
+     { "snapshotId": { "$in": [ "<staleId1>", "<staleId2>" ] } }
      ```
+   - A snapshot that commits after selection cannot be picked up by the same delete.
    - Logs the count of deleted stale documents.
 
 ## Configuration reference
