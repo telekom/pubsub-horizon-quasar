@@ -7,16 +7,21 @@
 package snapshot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Shopify/zk"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/telekom/quasar/internal/metrics"
 	"github.com/telekom/quasar/internal/snapshot/mongo"
 	"github.com/telekom/quasar/internal/snapshot/state"
 	"github.com/telekom/quasar/internal/snapshot/zoo"
@@ -62,12 +67,12 @@ func TestService_UpdateHead(t *testing.T) {
 			token := &state.ResumeToken{Value: "token"}
 			before := time.Now()
 
-			(&Service{}).updateHead(head, "next", 42, token)
+			(&Service{}).updateHead(head, state.HistoryEntry{ID: "next", DocumentCount: 42, Created: before}, token)
 
 			assert.Equal(t, "next", head.ID)
 			assert.EqualValues(t, 42, head.DocumentCount)
 			assert.Same(t, token, head.ResumeToken)
-			assert.False(t, head.Created.Before(before))
+			assert.Equal(t, before, head.Created)
 
 			var historyIds []string
 			for _, h := range head.History {
@@ -196,15 +201,77 @@ func TestService_Integration(t *testing.T) {
 	t.Run("ActivatePrepared", func(t *testing.T) {
 		t.Run("CopiesPreparedToActivated", func(t *testing.T) {
 			resetZNodes(t)
-			require.NoError(t, zooClient.Write(zoo.ZNodePrepared, []byte("prepared")))
+			prepared := `{"snapshotId":"snapshot-123","documentCount":1,"created":"2026-01-01T12:00:00Z"}`
+			require.NoError(t, zooClient.Write(zoo.ZNodePrepared, []byte(prepared)))
 			s := &Service{zoo: zooClient, activationPending: true}
 
-			s.activatePrepared(0)
+			var logs bytes.Buffer
+			previousLog := log
+			log = zerolog.New(&logs).Level(zerolog.InfoLevel)
+			t.Cleanup(func() { log = previousLog })
+			const delay = 200 * time.Millisecond
+			beforeMetrics := metrics.ScrapeForTesting(t)
+			before := time.Now()
+			s.activatePrepared(delay)
+			elapsed := time.Since(before)
+			afterMetrics := metrics.ScrapeForTesting(t)
+
+			duration := activationMetric(t, afterMetrics, "stage_duration_seconds_sum", "success") -
+				activationMetric(t, beforeMetrics, "stage_duration_seconds_sum", "success")
+			assert.Positive(t, duration)
+			// Compare with elapsed time so slow ZooKeeper requests do not look like a counted sleep.
+			assert.GreaterOrEqual(t, elapsed.Seconds()-duration, (delay / 2).Seconds(), "the histogram must exclude the activation delay")
 
 			activated, err := zooClient.Read(zoo.ZNodeActivated)
 			require.NoError(t, err)
-			assert.Equal(t, "prepared", string(activated))
+			assert.Equal(t, prepared, string(activated))
 			assert.False(t, s.activationPending)
+			var event struct {
+				Level      string    `json:"level"`
+				Stage      string    `json:"stage"`
+				SnapshotID string    `json:"snapshotId"`
+				PhaseAt    time.Time `json:"phaseAt"`
+			}
+			require.NoError(t, json.Unmarshal(logs.Bytes(), &event))
+			assert.Equal(t, "info", event.Level)
+			assert.Equal(t, "activated", event.Stage)
+			assert.Equal(t, "snapshot-123", event.SnapshotID)
+			assert.WithinRange(t, event.PhaseAt, before, time.Now())
+		})
+
+		t.Run("PendingAgeRequiresKnownHeads", func(t *testing.T) {
+			resetZNodes(t)
+			require.NoError(t, zooClient.Write(zoo.ZNodePrepared,
+				[]byte(`{"snapshotId":"next","created":"2026-01-01T12:00:00Z"}`)))
+			svc := &Service{zoo: zooClient}
+			created := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
+			assert.Equal(t, created, svc.pendingSince(t.Context()), "missing ACTIVATED is normal before the first activation")
+
+			require.NoError(t, zooClient.Write(zoo.ZNodeActivated, []byte(`{"snapshotId":"previous"}`)))
+			assert.Equal(t, created, svc.pendingSince(t.Context()))
+
+			offline, err := zoo.NewClient(ensemble.Addresses, 10*time.Second)
+			require.NoError(t, err)
+			offline.Disconnect()
+			assert.True(t, (&Service{zoo: offline}).pendingSince(t.Context()).IsZero(), "disconnected ZooKeeper makes pending unknown")
+
+			_, err = zkConn.SetACL(t.Context(), zoo.ZNodeActivated, zk.WorldACL(zk.PermWrite|zk.PermAdmin), -1)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := zkConn.SetACL(context.Background(), zoo.ZNodeActivated, zk.WorldACL(zk.PermAll), -1)
+				require.NoError(t, err)
+			})
+			assert.True(t, svc.pendingSince(t.Context()).IsZero(), "cannot claim pending if ACTIVATED is unreadable")
+
+			_, err = zkConn.SetACL(t.Context(), zoo.ZNodeActivated, zk.WorldACL(zk.PermAll), -1)
+			require.NoError(t, err)
+			assert.Equal(t, created, svc.pendingSince(t.Context()), "recovery does not reset the pending timestamp")
+
+			require.NoError(t, zooClient.Write(zoo.ZNodeActivated, []byte(`{"snapshotId":"next"}`)))
+			assert.True(t, svc.pendingSince(t.Context()).IsZero(), "the same ID is already active")
+
+			require.NoError(t, zooClient.Write(zoo.ZNodeActivated, []byte(`{}`)))
+			assert.True(t, svc.pendingSince(t.Context()).IsZero(), "invalid ACTIVATED makes pending unknown")
 		})
 
 		t.Run("KeepsPendingWhenPreparedMissing", func(t *testing.T) {
@@ -345,6 +412,7 @@ func TestService_Integration(t *testing.T) {
 				require.NoError(t, err)
 			})
 			require.False(t, svc.rebuildSnapshot())
+			assert.True(t, svc.pendingSince(t.Context()).IsZero(), "a failed PREPARED publication does not create a pending sample")
 			svc.cleanupSnapshots()
 			assert.EqualValues(t, 1, countSnapshot(t, stale))
 
@@ -410,9 +478,19 @@ func TestService_Integration(t *testing.T) {
 			svc.Stop()
 			prepared := readHead(t, zoo.ZNodePrepared)
 			// Diverging heads simulate a crash between preparation and activation.
-			require.NoError(t, zooClient.Write(zoo.ZNodeActivated, []byte("{}")))
+			require.NoError(t, zooClient.Write(zoo.ZNodeActivated, []byte(`{"snapshotId":"previous"}`)))
 
-			restarted := NewService(newMongoClient(t), zooClient, 100*time.Millisecond, 0, time.Hour)
+			_, err := zkConn.SetACL(t.Context(), zoo.ZNodeActivated, zk.WorldACL(zk.PermRead|zk.PermAdmin), -1)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := zkConn.SetACL(context.Background(), zoo.ZNodeActivated, zk.WorldACL(zk.PermAll), -1)
+				require.NoError(t, err)
+			})
+
+			beforeMetrics := metrics.ScrapeForTesting(t)
+			beforeFailure := activationMetric(t, beforeMetrics, "stage_attempts_total", "failure")
+			beforeSuccess := activationMetric(t, beforeMetrics, "stage_attempts_total", "success")
+			restarted := NewService(newMongoClient(t), zooClient, time.Second, 0, time.Hour)
 			require.NoError(t, restarted.Start())
 			t.Cleanup(restarted.Stop)
 
@@ -421,10 +499,38 @@ func TestService_Integration(t *testing.T) {
 			assert.Equal(t, prepared.ResumeToken.Value, restarted.head.ResumeToken.Value)
 			restarted.headMu.Unlock()
 
+			assert.Equal(t, prepared.Created, restarted.pendingSince(t.Context()), "restart preserves the pending timestamp")
+			restarted.activatePrepared(0)
+			restarted.activationPendingMu.Lock()
+			assert.True(t, restarted.activationPending)
+			restarted.activationPendingMu.Unlock()
+			assert.Equal(t, prepared.Created, restarted.pendingSince(t.Context()), "failed activation does not reset the age")
+			afterFailure := metrics.ScrapeForTesting(t)
+			assert.Greater(t, activationMetric(t, afterFailure, "stage_attempts_total", "failure"), beforeFailure)
+			assert.Equal(t, beforeSuccess, activationMetric(t, afterFailure, "stage_attempts_total", "success"))
+
+			_, err = zkConn.SetACL(t.Context(), zoo.ZNodeActivated, zk.WorldACL(zk.PermAll), -1)
+			require.NoError(t, err)
 			require.Eventually(t, activatedMatchesPrepared, waitTimeout, waitTick)
+			restarted.Stop()
+			afterRetry := metrics.ScrapeForTesting(t)
+			assert.Equal(t, beforeSuccess+1, activationMetric(t, afterRetry, "stage_attempts_total", "success"))
+			assert.True(t, restarted.pendingSince(t.Context()).IsZero(), "successful retry removes the pending sample")
 			assert.Equal(t, prepared.ID, readHead(t, zoo.ZNodePrepared).ID, "no snapshot without changes")
 		})
 	})
+}
+
+func activationMetric(t *testing.T, body, name, outcome string) float64 {
+	t.Helper()
+	_, sample, found := strings.Cut(body, "\nquasar_snapshot_"+name+`{outcome="`+outcome+`",stage="activated"} `)
+	if !found {
+		return 0
+	}
+	value, _, _ := strings.Cut(sample, "\n")
+	result, err := strconv.ParseFloat(value, 64)
+	require.NoError(t, err)
+	return result
 }
 
 func pauseMongo(t *testing.T, client *mongodriver.Client, name string, data bson.M) (func(), func()) {

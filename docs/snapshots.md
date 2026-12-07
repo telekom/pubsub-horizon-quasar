@@ -310,6 +310,28 @@ Cleanup Tick -> Gather Retained Snapshot IDs (Head + Prepared + Activated)
    - A snapshot that commits after selection cannot be picked up by the same delete.
    - Logs the count of deleted stale documents.
 
+## Snapshot metrics and logs
+
+When enabled, `/metrics` exposes the following metrics. Snapshot IDs appear in logs, not metric labels.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `quasar_snapshot_stage_timestamp_seconds` | Gauge | Unix timestamp in seconds of the last success per `stage`. |
+| `quasar_snapshot_stage_attempts_total` | Counter | Attempts, including retries, by `stage` and `outcome`. |
+| `quasar_snapshot_stage_duration_seconds` | Histogram | Duration of each attempt by `stage` and `outcome`, excluding the configured activation wait. |
+| `quasar_snapshot_pending_age_seconds` | Gauge | Age since `PREPARED.created` while the current `PREPARED` ID is not active, including the activation wait. No labels. |
+
+`stage` is `created` (MongoDB commit), `prepared` (publish `PREPARED`), or `activated` (publish `ACTIVATED`).
+`outcome` is `success` or `failure`; see error logs for the cause.
+A failed ZooKeeper preflight counts as `prepared/failure`, even if snapshot creation has not started.
+
+Pending age reads both ZooKeeper heads at scrape time with a shared timeout. It is absent when nothing is pending or the heads
+cannot be verified. Retries and restarts preserve the start time for the same snapshot ID.
+
+The INFO log `snapshot stage completed` includes `stage`, `snapshotId`, and a subsecond UTC timestamp `phaseAt`.
+In Grafana, match Quasar's `activated` log to the Java cache-switch log by snapshot ID:
+**pod lag = Java cache-switch time - Quasar `phaseAt`**. Clock skew and ZooKeeper notification timing can affect small differences.
+
 ## Configuration reference
 
 All snapshot-related settings are located under the `snapshot` configuration prefix:

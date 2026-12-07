@@ -13,15 +13,14 @@ import (
 
 	"github.com/Shopify/zk"
 	zlog "github.com/rs/zerolog/log"
+	"github.com/telekom/quasar/internal/metrics"
 	"github.com/telekom/quasar/internal/snapshot/mongo"
 	"github.com/telekom/quasar/internal/snapshot/state"
 	"github.com/telekom/quasar/internal/snapshot/zoo"
 	"go.mongodb.org/mongo-driver/bson"
 )
 
-var (
-	log = zlog.With().Str("logger", "snapshot").Logger()
-)
+var log = zlog.With().Str("logger", "snapshot").Logger()
 
 type Service struct {
 	mongo *mongo.Client
@@ -42,11 +41,19 @@ type Service struct {
 	svcCtxCancel context.CancelFunc
 	svcWg        sync.WaitGroup
 
+	unregisterPendingAge func()
+
 	svcRebuildInterval time.Duration
 	svcCleanupInterval time.Duration
 }
 
-func NewService(mongo *mongo.Client, zoo *zoo.Client, rebuildInterval time.Duration, activationDelay time.Duration, cleanupInterval time.Duration) *Service {
+func NewService(
+	mongo *mongo.Client,
+	zoo *zoo.Client,
+	rebuildInterval time.Duration,
+	activationDelay time.Duration,
+	cleanupInterval time.Duration,
+) *Service {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	return &Service{
@@ -108,48 +115,42 @@ func (s *Service) Start() error {
 		s.activationPending = true
 	}
 
+	unregister, err := metrics.RegisterSnapshotMetrics(s.pendingSince)
+	if err != nil {
+		log.Error().Err(err).Msg("failed to register snapshot pending age metric")
+	} else {
+		s.unregisterPendingAge = sync.OnceFunc(unregister)
+	}
+
 	s.svcWg.Go(s.waitForChanges)
 	s.svcWg.Go(s.runCleanupJob)
 	return nil
 }
 
 func (s *Service) initializeHead() error {
+	started := time.Now()
 	if _, err := s.zoo.Exists(zoo.ZNodePrepared); err != nil {
+		recordSnapshotAttempt(metrics.SnapshotStagePrepared, "", started, err)
 		return err
 	}
 
-	snapshotId, documentCount, err := s.mongo.CreateSnapshot()
+	entry, err := s.createSnapshot()
 	if err != nil {
 		return err
 	}
 
-	head := &state.Head{
-		HistoryEntry: state.HistoryEntry{
-			ID:            snapshotId,
-			DocumentCount: documentCount,
-			Created:       time.Now(),
-		},
-		History: make([]state.HistoryEntry, 0),
-	}
-
+	started = time.Now()
 	resumeToken, err := state.ParseResumeToken(s.mongo.ResumeToken())
 	if err != nil {
-		return err
-	}
-	head.ResumeToken = resumeToken
-
-	bytes, err := json.Marshal(head)
-	if err != nil {
+		recordSnapshotAttempt(metrics.SnapshotStagePrepared, entry.ID, started, err)
 		return err
 	}
 
-	if err := s.zoo.Write(zoo.ZNodePrepared, bytes); err != nil {
-		return err
-	}
-
-	s.head = head
-
-	return nil
+	return s.publishPrepared(&state.Head{
+		HistoryEntry: entry,
+		ResumeToken:  resumeToken,
+		History:      make([]state.HistoryEntry, 0),
+	}, started)
 }
 
 func (s *Service) fetchHead() (bool, error) {
@@ -237,33 +238,51 @@ func (s *Service) rebuildSnapshot() bool {
 	currentLastResumeToken := *s.lastResumeToken
 	s.lastResumeTokenMu.Unlock()
 
+	started := time.Now()
 	if ok, err := s.zoo.Exists(zoo.ZNodePrepared); err != nil || !ok {
-		log.Error().Err(err).Bool("exists", ok).Msg("failed to read prepared head")
+		if err == nil {
+			err = zk.ErrNoNode
+		}
+		recordSnapshotAttempt(metrics.SnapshotStagePrepared, "", started, err)
+		log.Error().Err(err).Msg("failed to read prepared head")
 		return false
 	}
 
-	snapshotId, documentCount, err := s.mongo.CreateSnapshot()
+	entry, err := s.createSnapshot()
 	if err != nil {
 		log.Error().Err(err).Msg("failed to create snapshot")
 		return false
 	}
-	s.updateHead(&currentHead, snapshotId, documentCount, &currentLastResumeToken)
 
-	bytes, err := json.Marshal(currentHead)
-	if err != nil {
-		log.Error().Err(err).Msg("failed to marshal head")
+	started = time.Now()
+	s.updateHead(&currentHead, entry, &currentLastResumeToken)
+	if err := s.publishPrepared(&currentHead, started); err != nil {
+		log.Error().Str("snapshotId", entry.ID).Err(err).Msg("failed to publish prepared head")
 		return false
 	}
-	err = s.zoo.Write(zoo.ZNodePrepared, bytes)
-	s.preparedWriteUncertain = err != nil
-	if err != nil {
-		log.Error().Str("snapshotId", snapshotId).Err(err).Msg("failed to write head")
-		return false
-	}
-
-	s.head = &currentHead
-	log.Debug().Str("snapshotId", snapshotId).Int64("documentCount", documentCount).Msg("head updated")
+	log.Debug().Str("snapshotId", entry.ID).Int64("documentCount", entry.DocumentCount).Msg("head updated")
 	return true
+}
+
+func (s *Service) createSnapshot() (state.HistoryEntry, error) {
+	started := time.Now()
+	id, count, err := s.mongo.CreateSnapshot()
+	created := recordSnapshotAttempt(metrics.SnapshotStageCreated, id, started, err)
+	return state.HistoryEntry{ID: id, DocumentCount: count, Created: created}, err
+}
+
+func (s *Service) publishPrepared(head *state.Head, started time.Time) error {
+	bytes, err := json.Marshal(head)
+	if err == nil {
+		err = s.zoo.Write(zoo.ZNodePrepared, bytes)
+		s.preparedWriteUncertain = err != nil
+	}
+	recordSnapshotAttempt(metrics.SnapshotStagePrepared, head.ID, started, err)
+	if err != nil {
+		return err
+	}
+	s.head = head
+	return nil
 }
 
 func (s *Service) runCleanupJob() {
@@ -288,9 +307,9 @@ func (s *Service) cleanupSnapshots() {
 		return
 	}
 	log.Debug().
-    Strs("snapshotIds", snapshotIds).
-    Int64("documentCount", result.DeletedCount).
-    Msg("cleaned up stale snapshots")
+		Strs("snapshotIds", snapshotIds).
+		Int64("documentCount", result.DeletedCount).
+		Msg("cleaned up stale snapshots")
 }
 
 func (s *Service) collectStaleSnapshotIds() []string {
@@ -327,21 +346,15 @@ func (s *Service) collectStaleSnapshotIds() []string {
 	return snapshotIds
 }
 
-func (s *Service) updateHead(head *state.Head, snapshotId string, documentCount int64, resumeToken *state.ResumeToken) {
-	head.History = append(head.History, state.HistoryEntry{
-		ID:            head.ID,
-		DocumentCount: head.DocumentCount,
-		Created:       head.Created,
-	})
+func (s *Service) updateHead(head *state.Head, entry state.HistoryEntry, resumeToken *state.ResumeToken) {
+	head.History = append(head.History, head.HistoryEntry)
 
 	if len(head.History) > 3 {
 		head.History = head.History[1:]
 	}
 
-	head.ID = snapshotId
-	head.DocumentCount = documentCount
+	head.HistoryEntry = entry
 	head.ResumeToken = resumeToken
-	head.Created = time.Now()
 }
 
 func (s *Service) changesPresent() bool {
@@ -398,32 +411,78 @@ func (s *Service) activatePrepared(activationDelay time.Duration) {
 	s.activationPendingMu.Lock()
 	defer s.activationPendingMu.Unlock()
 
+	started := time.Now()
 	preparedBytes, err := s.zoo.Read(zoo.ZNodePrepared)
 	if err != nil {
+		recordSnapshotAttempt(metrics.SnapshotStageActivated, "", started, err)
 		log.Error().
 			Err(err).
 			Msg("failed to read prepare-head during activation")
 		return
 	}
 
+	var head struct {
+		ID string `json:"snapshotId"`
+	}
+	if err := json.Unmarshal(preparedBytes, &head); err != nil || head.ID == "" {
+		log.Warn().Err(err).Msg("could not identify snapshot in prepared head during activation")
+		head.ID = ""
+	}
+
 	log.Debug().
 		Str("activationDelay", activationDelay.String()).
 		Msg("waiting for activation delay to pass")
+	waitStarted := time.Now()
 	time.Sleep(activationDelay)
+	started = started.Add(time.Since(waitStarted))
 
-	if err := s.zoo.Write(zoo.ZNodeActivated, preparedBytes); err != nil {
+	err = s.zoo.Write(zoo.ZNodeActivated, preparedBytes)
+	recordSnapshotAttempt(metrics.SnapshotStageActivated, head.ID, started, err)
+	if err != nil {
 		log.Error().
 			Err(err).
+			Str("snapshotId", head.ID).
 			Msg("failed to write activate-head during activation")
 		return
 	}
 
 	s.activationPending = false
-	log.Debug().
-		Msg("activation succeeded")
+}
+
+func recordSnapshotAttempt(stage, id string, started time.Time, err error) time.Time {
+	finished := time.Now()
+	metrics.RecordSnapshotAttempt(stage, finished, finished.Sub(started), err == nil)
+	if err == nil && id != "" {
+		log.Info().
+			Str("stage", stage).
+			Str("snapshotId", id).
+			Str("phaseAt", finished.UTC().Format(time.RFC3339Nano)).
+			Msg("snapshot stage completed")
+	}
+	return finished
+}
+
+func (s *Service) pendingSince(ctx context.Context) time.Time {
+	// Read ACTIVATED first so a concurrent publication does not make a superseded PREPARED look pending.
+	activatedBytes, err := s.zoo.ReadWithContext(ctx, zoo.ZNodeActivated)
+	var activated state.HistoryEntry
+	if !errors.Is(err, zk.ErrNoNode) {
+		if err != nil || json.Unmarshal(activatedBytes, &activated) != nil || activated.ID == "" {
+			return time.Time{}
+		}
+	}
+	preparedBytes, err := s.zoo.ReadWithContext(ctx, zoo.ZNodePrepared)
+	var prepared state.HistoryEntry
+	if err != nil || json.Unmarshal(preparedBytes, &prepared) != nil || prepared.ID == "" || prepared.ID == activated.ID {
+		return time.Time{}
+	}
+	return prepared.Created
 }
 
 func (s *Service) Stop() {
 	s.svcCtxCancel()
+	if s.unregisterPendingAge != nil {
+		s.unregisterPendingAge()
+	}
 	s.svcWg.Wait()
 }
