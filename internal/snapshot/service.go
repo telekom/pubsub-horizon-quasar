@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"sync"
 	"time"
 
@@ -28,8 +27,9 @@ type Service struct {
 	mongo *mongo.Client
 	zoo   *zoo.Client
 
-	head   *state.Head
-	headMu sync.Mutex
+	head                   *state.Head
+	preparedWriteUncertain bool
+	headMu                 sync.Mutex
 
 	lastResumeToken   *state.ResumeToken
 	lastResumeTokenMu sync.Mutex
@@ -177,53 +177,9 @@ func (s *Service) waitForChanges() {
 
 		case <-time.After(s.svcRebuildInterval):
 			if s.changesPresent() {
-				s.headMu.Lock()
-				currentHead := *s.head
-				s.headMu.Unlock()
-
-				s.lastResumeTokenMu.Lock()
-				currentLastResumeToken := *s.lastResumeToken
-				s.lastResumeTokenMu.Unlock()
-
-				if ok, err := s.zoo.Exists(zoo.ZNodePrepared); err != nil || !ok {
-					log.Error().
-						Err(err).
-						Bool("exists", ok).
-						Msg("failed to read prepared head")
+				if !s.rebuildSnapshot() {
 					continue
 				}
-
-				snapshotId, documentCount, err := s.mongo.CreateSnapshot()
-				if err != nil {
-					log.Error().Err(err).Msg("failed to create snapshot")
-					continue
-				}
-
-				s.updateHead(&currentHead, snapshotId, documentCount, &currentLastResumeToken)
-
-				bytes, err := json.Marshal(currentHead)
-				if err != nil {
-					log.Error().Err(err).Msg("failed to marshal head")
-					continue
-				}
-
-				if err := s.zoo.Write(zoo.ZNodePrepared, bytes); err != nil {
-					log.Error().
-						Str("snapshotId", snapshotId).
-						Err(err).
-						Msg("failed to write head")
-					continue
-				}
-
-				log.Debug().
-					Str("snapshotId", snapshotId).
-					Int64("documentCount", documentCount).
-					Msg("head updated")
-
-				s.headMu.Lock()
-				s.head = &currentHead
-				s.headMu.Unlock()
-
 				s.activationPendingMu.Lock()
 				s.activationPending = true
 				s.activationPendingMu.Unlock()
@@ -271,58 +227,104 @@ func (s *Service) waitForChanges() {
 	}
 }
 
+func (s *Service) rebuildSnapshot() bool {
+	// A committed snapshot must not become a cleanup candidate before publication.
+	s.headMu.Lock()
+	defer s.headMu.Unlock()
+	currentHead := *s.head
+
+	s.lastResumeTokenMu.Lock()
+	currentLastResumeToken := *s.lastResumeToken
+	s.lastResumeTokenMu.Unlock()
+
+	if ok, err := s.zoo.Exists(zoo.ZNodePrepared); err != nil || !ok {
+		log.Error().Err(err).Bool("exists", ok).Msg("failed to read prepared head")
+		return false
+	}
+
+	snapshotId, documentCount, err := s.mongo.CreateSnapshot()
+	if err != nil {
+		log.Error().Err(err).Msg("failed to create snapshot")
+		return false
+	}
+	s.updateHead(&currentHead, snapshotId, documentCount, &currentLastResumeToken)
+
+	bytes, err := json.Marshal(currentHead)
+	if err != nil {
+		log.Error().Err(err).Msg("failed to marshal head")
+		return false
+	}
+	err = s.zoo.Write(zoo.ZNodePrepared, bytes)
+	s.preparedWriteUncertain = err != nil
+	if err != nil {
+		log.Error().Str("snapshotId", snapshotId).Err(err).Msg("failed to write head")
+		return false
+	}
+
+	s.head = &currentHead
+	log.Debug().Str("snapshotId", snapshotId).Int64("documentCount", documentCount).Msg("head updated")
+	return true
+}
+
 func (s *Service) runCleanupJob() {
 	for {
 		select {
-
 		case <-time.After(s.svcCleanupInterval):
-			s.headMu.Lock()
-
-			retainedSnapshotIds := s.head.GetSnapshotIds()
-
-			activatedHeadBytes, err := s.zoo.Read(zoo.ZNodeActivated)
-			if err != nil && !errors.Is(err, zk.ErrNoNode) {
-				log.Error().
-					Err(err).
-					Msg("failed to retrieve activated head during cleanup")
-				s.headMu.Unlock()
-				continue
-			} else {
-				var activatedHead state.Head
-				if err := json.Unmarshal(activatedHeadBytes, &activatedHead); err != nil {
-					log.Error().
-						Err(err).
-						Msg("failed to unmarshal the activated head")
-
-					s.headMu.Unlock()
-					continue
-				}
-
-				for _, snapshotId := range activatedHead.GetSnapshotIds() {
-					if !slices.Contains(retainedSnapshotIds, snapshotId) {
-						retainedSnapshotIds = append(retainedSnapshotIds, snapshotId)
-					}
-				}
-			}
-
-			result, err := s.mongo.DeleteStaleSnapshots(retainedSnapshotIds)
-			if err != nil {
-				log.Error().
-					Err(err).
-					Msg("cleanup of stale snapshots failed")
-			} else {
-				log.Debug().
-					Int64("documentCount", result.DeletedCount).
-					Msg("cleaned up stale snapshots")
-			}
-
-			s.headMu.Unlock()
-
+			s.cleanupSnapshots()
 		case <-s.svcCtx.Done():
 			return
-
 		}
 	}
+}
+
+func (s *Service) cleanupSnapshots() {
+	snapshotIds := s.collectStaleSnapshotIds()
+	if len(snapshotIds) == 0 {
+		return
+	}
+	result, err := s.mongo.DeleteSnapshots(s.svcCtx, snapshotIds)
+	if err != nil {
+		log.Error().Err(err).Msg("cleanup of stale snapshots failed")
+		return
+	}
+	log.Debug().
+    Strs("snapshotIds", snapshotIds).
+    Int64("documentCount", result.DeletedCount).
+    Msg("cleaned up stale snapshots")
+}
+
+func (s *Service) collectStaleSnapshotIds() []string {
+	s.headMu.Lock()
+	defer s.headMu.Unlock()
+
+	// A failed ZooKeeper write may still have published an ID not in memory.
+	if s.preparedWriteUncertain {
+		return nil
+	}
+	retainedSnapshotIds := s.head.GetSnapshotIds()
+	for _, path := range [...]string{zoo.ZNodePrepared, zoo.ZNodeActivated} {
+		bytes, err := s.zoo.Read(path)
+		if path == zoo.ZNodeActivated && errors.Is(err, zk.ErrNoNode) {
+			continue
+		}
+		if err != nil {
+			log.Error().Err(err).Str("znode", path).Msg("failed to retrieve snapshot head during cleanup")
+			return nil
+		}
+		var head state.Head
+		if err := json.Unmarshal(bytes, &head); err != nil || head.ID == "" {
+			log.Error().Err(err).Str("znode", path).Msg("invalid snapshot head during cleanup")
+			return nil
+		}
+		retainedSnapshotIds = append(retainedSnapshotIds, head.GetSnapshotIds()...)
+	}
+
+	snapshotIds, err := s.mongo.FindStaleSnapshotIds(s.svcCtx, retainedSnapshotIds)
+	if err != nil {
+		log.Error().Err(err).Msg("failed to find stale snapshots")
+		return nil
+	}
+	return snapshotIds
 }
 
 func (s *Service) updateHead(head *state.Head, snapshotId string, documentCount int64, resumeToken *state.ResumeToken) {
