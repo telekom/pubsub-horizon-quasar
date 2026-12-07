@@ -287,7 +287,10 @@ func (s *Service) cleanupSnapshots() {
 		log.Error().Err(err).Msg("cleanup of stale snapshots failed")
 		return
 	}
-	log.Debug().Int64("documentCount", result.DeletedCount).Msg("cleaned up stale snapshots")
+	log.Debug().
+    Strs("snapshotIds", snapshotIds).
+    Int64("documentCount", result.DeletedCount).
+    Msg("cleaned up stale snapshots")
 }
 
 func (s *Service) collectStaleSnapshotIds() []string {
