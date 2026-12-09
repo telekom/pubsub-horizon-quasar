@@ -245,7 +245,7 @@ func (s *Service) rebuildSnapshot() bool {
 			err = zk.ErrNoNode
 		}
 		recordSnapshotAttempt(metrics.SnapshotStagePrepared, "", started, err)
-		log.Error().Err(err).Msg("failed to read prepared head")
+		log.Error().Err(err).Bool("exists", ok).Msg("failed to read prepared head")
 		return false
 	}
 	preflightDuration := time.Since(started)

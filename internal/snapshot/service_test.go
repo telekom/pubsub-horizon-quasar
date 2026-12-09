@@ -505,7 +505,7 @@ func TestService_Integration(t *testing.T) {
 			beforeMetrics := metrics.ScrapeForTesting(t)
 			beforeFailure := snapshotMetric(t, beforeMetrics, "stage_attempts_total", "activated", "failure")
 			beforeSuccess := snapshotMetric(t, beforeMetrics, "stage_attempts_total", "activated", "success")
-			restarted := NewService(newMongoClient(t), zooClient, time.Second, 0, time.Hour)
+			restarted := NewService(newMongoClient(t), zooClient, 100*time.Millisecond, 0, time.Hour)
 			require.NoError(t, restarted.Start())
 			t.Cleanup(restarted.Stop)
 
