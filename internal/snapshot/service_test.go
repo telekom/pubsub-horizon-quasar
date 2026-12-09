@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Shopify/zk"
@@ -38,6 +39,20 @@ const (
 	waitTimeout   = 30 * time.Second
 	waitTick      = 50 * time.Millisecond
 )
+
+func TestService_PublishPreparedIncludesPreflightDuration(t *testing.T) {
+	const metric = "stage_duration_seconds_sum"
+	before := snapshotMetric(t, metrics.ScrapeForTesting(t), metric, "prepared", "failure")
+	synctest.Test(t, func(t *testing.T) {
+		// An out-of-range timestamp fails JSON encoding before any ZooKeeper write.
+		head := &state.Head{HistoryEntry: state.HistoryEntry{Created: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}}
+		started := time.Now()
+		time.Sleep(100 * time.Millisecond)
+		require.Error(t, (&Service{}).publishPrepared(head, started, 2*time.Second))
+	})
+	after := snapshotMetric(t, metrics.ScrapeForTesting(t), metric, "prepared", "failure")
+	assert.InDelta(t, 2.1, after-before, 1e-9)
+}
 
 func TestService_UpdateHead(t *testing.T) {
 	entry := func(id string) state.HistoryEntry {
@@ -216,8 +231,8 @@ func TestService_Integration(t *testing.T) {
 			elapsed := time.Since(before)
 			afterMetrics := metrics.ScrapeForTesting(t)
 
-			duration := activationMetric(t, afterMetrics, "stage_duration_seconds_sum", "success") -
-				activationMetric(t, beforeMetrics, "stage_duration_seconds_sum", "success")
+			duration := snapshotMetric(t, afterMetrics, "stage_duration_seconds_sum", "activated", "success") -
+				snapshotMetric(t, beforeMetrics, "stage_duration_seconds_sum", "activated", "success")
 			assert.Positive(t, duration)
 			// Compare with elapsed time so slow ZooKeeper requests do not look like a counted sleep.
 			assert.GreaterOrEqual(t, elapsed.Seconds()-duration, (delay / 2).Seconds(), "the histogram must exclude the activation delay")
@@ -488,8 +503,8 @@ func TestService_Integration(t *testing.T) {
 			})
 
 			beforeMetrics := metrics.ScrapeForTesting(t)
-			beforeFailure := activationMetric(t, beforeMetrics, "stage_attempts_total", "failure")
-			beforeSuccess := activationMetric(t, beforeMetrics, "stage_attempts_total", "success")
+			beforeFailure := snapshotMetric(t, beforeMetrics, "stage_attempts_total", "activated", "failure")
+			beforeSuccess := snapshotMetric(t, beforeMetrics, "stage_attempts_total", "activated", "success")
 			restarted := NewService(newMongoClient(t), zooClient, time.Second, 0, time.Hour)
 			require.NoError(t, restarted.Start())
 			t.Cleanup(restarted.Stop)
@@ -506,24 +521,24 @@ func TestService_Integration(t *testing.T) {
 			restarted.activationPendingMu.Unlock()
 			assert.Equal(t, prepared.Created, restarted.pendingSince(t.Context()), "failed activation does not reset the age")
 			afterFailure := metrics.ScrapeForTesting(t)
-			assert.Greater(t, activationMetric(t, afterFailure, "stage_attempts_total", "failure"), beforeFailure)
-			assert.Equal(t, beforeSuccess, activationMetric(t, afterFailure, "stage_attempts_total", "success"))
+			assert.Greater(t, snapshotMetric(t, afterFailure, "stage_attempts_total", "activated", "failure"), beforeFailure)
+			assert.Equal(t, beforeSuccess, snapshotMetric(t, afterFailure, "stage_attempts_total", "activated", "success"))
 
 			_, err = zkConn.SetACL(t.Context(), zoo.ZNodeActivated, zk.WorldACL(zk.PermAll), -1)
 			require.NoError(t, err)
 			require.Eventually(t, activatedMatchesPrepared, waitTimeout, waitTick)
 			restarted.Stop()
 			afterRetry := metrics.ScrapeForTesting(t)
-			assert.Equal(t, beforeSuccess+1, activationMetric(t, afterRetry, "stage_attempts_total", "success"))
+			assert.Equal(t, beforeSuccess+1, snapshotMetric(t, afterRetry, "stage_attempts_total", "activated", "success"))
 			assert.True(t, restarted.pendingSince(t.Context()).IsZero(), "successful retry removes the pending sample")
 			assert.Equal(t, prepared.ID, readHead(t, zoo.ZNodePrepared).ID, "no snapshot without changes")
 		})
 	})
 }
 
-func activationMetric(t *testing.T, body, name, outcome string) float64 {
+func snapshotMetric(t *testing.T, body, name, stage, outcome string) float64 {
 	t.Helper()
-	_, sample, found := strings.Cut(body, "\nquasar_snapshot_"+name+`{outcome="`+outcome+`",stage="activated"} `)
+	_, sample, found := strings.Cut(body, "\nquasar_snapshot_"+name+`{outcome="`+outcome+`",stage="`+stage+`"} `)
 	if !found {
 		return 0
 	}

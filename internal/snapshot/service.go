@@ -133,6 +133,7 @@ func (s *Service) initializeHead() error {
 		recordSnapshotAttempt(metrics.SnapshotStagePrepared, "", started, err)
 		return err
 	}
+	preflightDuration := time.Since(started)
 
 	entry, err := s.createSnapshot()
 	if err != nil {
@@ -142,7 +143,7 @@ func (s *Service) initializeHead() error {
 	started = time.Now()
 	resumeToken, err := state.ParseResumeToken(s.mongo.ResumeToken())
 	if err != nil {
-		recordSnapshotAttempt(metrics.SnapshotStagePrepared, entry.ID, started, err)
+		recordSnapshotAttempt(metrics.SnapshotStagePrepared, entry.ID, started.Add(-preflightDuration), err)
 		return err
 	}
 
@@ -150,7 +151,7 @@ func (s *Service) initializeHead() error {
 		HistoryEntry: entry,
 		ResumeToken:  resumeToken,
 		History:      make([]state.HistoryEntry, 0),
-	}, started)
+	}, started, preflightDuration)
 }
 
 func (s *Service) fetchHead() (bool, error) {
@@ -247,6 +248,7 @@ func (s *Service) rebuildSnapshot() bool {
 		log.Error().Err(err).Msg("failed to read prepared head")
 		return false
 	}
+	preflightDuration := time.Since(started)
 
 	entry, err := s.createSnapshot()
 	if err != nil {
@@ -256,7 +258,7 @@ func (s *Service) rebuildSnapshot() bool {
 
 	started = time.Now()
 	s.updateHead(&currentHead, entry, &currentLastResumeToken)
-	if err := s.publishPrepared(&currentHead, started); err != nil {
+	if err := s.publishPrepared(&currentHead, started, preflightDuration); err != nil {
 		log.Error().Str("snapshotId", entry.ID).Err(err).Msg("failed to publish prepared head")
 		return false
 	}
@@ -271,13 +273,13 @@ func (s *Service) createSnapshot() (state.HistoryEntry, error) {
 	return state.HistoryEntry{ID: id, DocumentCount: count, Created: created}, err
 }
 
-func (s *Service) publishPrepared(head *state.Head, started time.Time) error {
+func (s *Service) publishPrepared(head *state.Head, started time.Time, preflightDuration time.Duration) error {
 	bytes, err := json.Marshal(head)
 	if err == nil {
 		err = s.zoo.Write(zoo.ZNodePrepared, bytes)
 		s.preparedWriteUncertain = err != nil
 	}
-	recordSnapshotAttempt(metrics.SnapshotStagePrepared, head.ID, started, err)
+	recordSnapshotAttempt(metrics.SnapshotStagePrepared, head.ID, started.Add(-preflightDuration), err)
 	if err != nil {
 		return err
 	}

@@ -323,7 +323,8 @@ When enabled, `/metrics` exposes the following metrics. Snapshot IDs appear in l
 
 `stage` is `created` (MongoDB commit), `prepared` (publish `PREPARED`), or `activated` (publish `ACTIVATED`).
 `outcome` is `success` or `failure`; see error logs for the cause.
-A failed ZooKeeper preflight counts as `prepared/failure`, even if snapshot creation has not started.
+The `prepared` duration includes the ZooKeeper existence check and excludes MongoDB snapshot creation.
+A failed existence check counts as `prepared/failure`, even if snapshot creation has not started.
 
 Pending age reads both ZooKeeper heads at scrape time with a shared timeout. It is absent when nothing is pending or the heads
 cannot be verified. Retries and restarts preserve the start time for the same snapshot ID.
