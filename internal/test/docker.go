@@ -201,6 +201,10 @@ func SetupMongoReplicaSet(t *testing.T) string {
 	require.NoError(t, replicaPool.Retry(func() error {
 		return direct.Database("admin").RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Err()
 	}))
+	// replSetInitiate checks the quorum only once, so every member must accept connections first.
+	for _, address := range addresses[1:] {
+		waitForMongoMember(ctx, t, replicaPool, address)
+	}
 	members := make(bson.A, 0, len(addresses))
 	for i, address := range addresses {
 		members = append(members, bson.D{{Key: "_id", Value: i}, {Key: "host", Value: address}})
@@ -214,6 +218,18 @@ func SetupMongoReplicaSet(t *testing.T) string {
 	defer func() { require.NoError(t, client.Disconnect(context.Background())) }()
 	require.NoError(t, replicaPool.Retry(func() error { return client.Ping(ctx, readpref.Primary()) }))
 	return uri
+}
+
+// waitForMongoMember blocks until the replica-set member at address answers hello.
+func waitForMongoMember(ctx context.Context, t *testing.T, pool *dockertest.Pool, address string) {
+	t.Helper()
+	member, err := mongo.Connect(ctx, options.Client().
+		ApplyURI("mongodb://"+address+"/?directConnection=true").SetServerSelectionTimeout(time.Second))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, member.Disconnect(context.Background())) }()
+	require.NoError(t, pool.Retry(func() error {
+		return member.Database("admin").RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Err()
+	}))
 }
 
 // reserveMongoPorts selects three distinct free loopback ports and releases them before Docker starts.
