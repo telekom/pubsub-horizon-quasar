@@ -53,6 +53,12 @@ func (c *Client) Read(zNode string) ([]byte, error) {
 	return bytes, err
 }
 
+// ReadWithContext reads a znode using the caller's context.
+func (c *Client) ReadWithContext(ctx context.Context, zNode string) ([]byte, error) {
+	bytes, _, err := c.conn.Get(ctx, zNode)
+	return bytes, err
+}
+
 func (c *Client) Write(zNode string, data []byte) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
