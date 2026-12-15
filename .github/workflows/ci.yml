@@ -23,6 +23,8 @@ jobs:
   publish:
     if: github.event_name == 'push'
     needs: [build]
+    permissions:
+      contents: write # Trivy submits the image's packages to the GitHub dependency graph
     uses: telekom/pubsub-horizon-ci/.github/workflows/docker-publish.yml@main
     with:
       component: quasar
