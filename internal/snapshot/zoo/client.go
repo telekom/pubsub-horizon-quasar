@@ -59,6 +59,11 @@ func (c *Client) ReadWithContext(ctx context.Context, zNode string) ([]byte, err
 	return bytes, err
 }
 
+// IsConnected reports whether the client holds an active ZooKeeper session.
+func (c *Client) IsConnected() bool {
+	return c != nil && c.conn != nil && c.conn.State() == zk.StateHasSession
+}
+
 func (c *Client) Write(zNode string, data []byte) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

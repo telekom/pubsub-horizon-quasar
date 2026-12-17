@@ -320,14 +320,17 @@ When enabled, `/metrics` exposes the following metrics. Snapshot IDs appear in l
 | `quasar_snapshot_stage_attempts_total` | Counter | Attempts, including retries, by `stage` and `outcome`. |
 | `quasar_snapshot_stage_duration_seconds` | Histogram | Duration of each attempt by `stage` and `outcome`, excluding the configured activation wait. |
 | `quasar_snapshot_pending_age_seconds` | Gauge | Age since `PREPARED.created` while the current `PREPARED` ID is not active, including the activation wait. No labels. |
+| `quasar_snapshot_zookeeper_connected` | Gauge | `1` while the ZooKeeper client holds an active session, `0` otherwise. No labels. |
 
 `stage` is `created` (MongoDB commit), `prepared` (publish `PREPARED`), or `activated` (publish `ACTIVATED`).
 `outcome` is `success` or `failure`; see error logs for the cause.
 The `prepared` duration includes the ZooKeeper existence check and excludes MongoDB snapshot creation.
 A failed existence check counts as `prepared/failure`, even if snapshot creation has not started.
 
-Pending age reads both ZooKeeper heads at scrape time with a shared timeout. It is absent when nothing is pending or the heads
-cannot be verified. Retries and restarts preserve the start time for the same snapshot ID.
+`quasar_snapshot_zookeeper_connected` reads the client's in-memory session state without network I/O and is registered only while
+the snapshot service is running. Pending age reads both ZooKeeper heads at scrape time with a shared timeout when the session is
+connected. It is absent when nothing is pending or the heads cannot be verified. Retries and restarts preserve the start time for
+the same snapshot ID.
 
 The INFO log `snapshot stage completed` includes `stage`, `snapshotId`, and a subsecond UTC timestamp `phaseAt`.
 In Grafana, match Quasar's `activated` log to the Java cache-switch log by snapshot ID:

@@ -48,6 +48,10 @@ var (
 		prometheus.BuildFQName(namespace, snapshotSubsystem, "pending_age_seconds"),
 		"Age of the current prepared snapshot that has not been activated.", nil, nil,
 	)
+	snapshotZookeeperConnectedDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, snapshotSubsystem, "zookeeper_connected"),
+		"Whether the snapshot ZooKeeper client holds an active session (1 = connected, 0 = disconnected).", nil, nil,
+	)
 )
 
 func init() {
@@ -65,15 +69,27 @@ func RecordSnapshotAttempt(stage string, finished time.Time, duration time.Durat
 	snapshotStageDuration.WithLabelValues(stage, outcome).Observe(duration.Seconds())
 }
 
-type snapshotPendingAge struct {
-	since func(context.Context) time.Time
+type snapshotCollector struct {
+	since              func(context.Context) time.Time
+	zookeeperConnected func() bool
 }
 
-func (c snapshotPendingAge) Describe(ch chan<- *prometheus.Desc) {
+func (c snapshotCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- snapshotPendingAgeDesc
+	ch <- snapshotZookeeperConnectedDesc
 }
 
-func (c snapshotPendingAge) Collect(ch chan<- prometheus.Metric) {
+func (c snapshotCollector) Collect(ch chan<- prometheus.Metric) {
+	var connected float64
+	if c.zookeeperConnected != nil && c.zookeeperConnected() {
+		connected = 1
+	}
+	ch <- prometheus.MustNewConstMetric(snapshotZookeeperConnectedDesc, prometheus.GaugeValue, connected)
+
+	if connected == 0 && c.zookeeperConnected != nil {
+		return
+	}
+
 	timeout := time.Second
 	if config.Current.Metrics.Timeout > 0 {
 		timeout = min(timeout, config.Current.Metrics.Timeout/2)
@@ -81,15 +97,17 @@ func (c snapshotPendingAge) Collect(ch chan<- prometheus.Metric) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	if since := c.since(ctx); !since.IsZero() {
-		age := max(0, time.Since(since).Seconds())
-		ch <- prometheus.MustNewConstMetric(snapshotPendingAgeDesc, prometheus.GaugeValue, age)
+	if c.since != nil {
+		if since := c.since(ctx); !since.IsZero() {
+			age := max(0, time.Since(since).Seconds())
+			ch <- prometheus.MustNewConstMetric(snapshotPendingAgeDesc, prometheus.GaugeValue, age)
+		}
 	}
 }
 
-// RegisterSnapshotMetrics registers the active publisher's pending-age collector and initializes attempt series.
-func RegisterSnapshotMetrics(since func(context.Context) time.Time) (func(), error) {
-	collector := &snapshotPendingAge{since: since}
+// RegisterSnapshotMetrics registers the active publisher's scrape-time collectors and initializes attempt series.
+func RegisterSnapshotMetrics(since func(context.Context) time.Time, zookeeperConnected func() bool) (func(), error) {
+	collector := &snapshotCollector{since: since, zookeeperConnected: zookeeperConnected}
 	if err := registry.Register(collector); err != nil {
 		return nil, err
 	}
