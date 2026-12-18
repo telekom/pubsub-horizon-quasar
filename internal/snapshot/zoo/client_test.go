@@ -23,7 +23,15 @@ func TestClient_NewClient(t *testing.T) {
 
 		require.NoError(t, err)
 		require.NotNil(t, client)
+		t.Cleanup(client.Disconnect)
 		assert.Less(t, elapsed, time.Second, "NewClient must not block waiting for connectivity")
+		assert.False(t, client.IsConnected())
+	})
+
+	t.Run("NilClientIsDisconnected", func(t *testing.T) {
+		var nilClient *Client
+		assert.False(t, nilClient.IsConnected())
+		assert.False(t, (&Client{}).IsConnected())
 	})
 
 	t.Run("EmptyAddressesReturnsError", func(t *testing.T) {
@@ -46,6 +54,7 @@ func TestClient_Ensemble(t *testing.T) {
 		_, err := client.Read("/")
 		return err == nil
 	}, 30*time.Second, 100*time.Millisecond)
+	assert.True(t, client.IsConnected())
 
 	headPath := ZNodeHead
 	preparePath := ZNodePrepared
@@ -114,10 +123,12 @@ func TestClient_Ensemble(t *testing.T) {
 			data, err := client.Read(headPath)
 			return err == nil && string(data) == "v3"
 		}, 30*time.Second, 200*time.Millisecond, "client should fail over to a remaining quorum member")
+		assert.True(t, client.IsConnected())
 	})
 
 	t.Run("Disconnect", func(t *testing.T) {
 		client.Disconnect()
+		require.Eventually(t, func() bool { return !client.IsConnected() }, 5*time.Second, 20*time.Millisecond)
 
 		_, err := client.Read(headPath)
 		assert.Error(t, err)

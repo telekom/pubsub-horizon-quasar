@@ -453,6 +453,7 @@ func TestService_Integration(t *testing.T) {
 		initial := readHead(t, zoo.ZNodePrepared)
 
 		t.Run("InitializesHeadOnFreshStart", func(t *testing.T) {
+			assert.Contains(t, metrics.ScrapeForTesting(t), "\nquasar_snapshot_zookeeper_connected 1\n")
 			assert.NotEmpty(t, initial.ID)
 			assert.EqualValues(t, 2, initial.DocumentCount)
 			assert.Empty(t, initial.History)
@@ -529,6 +530,7 @@ func TestService_Integration(t *testing.T) {
 			require.Eventually(t, activatedMatchesPrepared, waitTimeout, waitTick)
 			restarted.Stop()
 			afterRetry := metrics.ScrapeForTesting(t)
+			assert.NotContains(t, afterRetry, "quasar_snapshot_zookeeper_connected")
 			assert.Equal(t, beforeSuccess+1, snapshotMetric(t, afterRetry, "stage_attempts_total", "activated", "success"))
 			assert.True(t, restarted.pendingSince(t.Context()).IsZero(), "successful retry removes the pending sample")
 			assert.Equal(t, prepared.ID, readHead(t, zoo.ZNodePrepared).ID, "no snapshot without changes")

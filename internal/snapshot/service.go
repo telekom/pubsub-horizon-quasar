@@ -115,9 +115,9 @@ func (s *Service) Start() error {
 		s.activationPending = true
 	}
 
-	unregister, err := metrics.RegisterSnapshotMetrics(s.pendingSince)
+	unregister, err := metrics.RegisterSnapshotMetrics(s.pendingSince, s.zoo.IsConnected)
 	if err != nil {
-		log.Error().Err(err).Msg("failed to register snapshot pending age metric")
+		log.Error().Err(err).Msg("failed to register snapshot metrics")
 	} else {
 		s.unregisterPendingAge = sync.OnceFunc(unregister)
 	}
@@ -465,6 +465,9 @@ func recordSnapshotAttempt(stage, id string, started time.Time, err error) time.
 }
 
 func (s *Service) pendingSince(ctx context.Context) time.Time {
+	if !s.zoo.IsConnected() {
+		return time.Time{}
+	}
 	// Read ACTIVATED first so a concurrent publication does not make a superseded PREPARED look pending.
 	activatedBytes, err := s.zoo.ReadWithContext(ctx, zoo.ZNodeActivated)
 	var activated state.HistoryEntry
